@@ -1,0 +1,7 @@
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+app/libs/ffmpeg-kit.aar
+app/libs/FFmpegKit-source-commit.txt
