@@ -69,28 +69,65 @@ class TabloApi(private val context: Context) {
     var session: TabloSession? = CredentialStore.load(context)
         private set
 
-    fun login(email: String, password: String): TabloSession {
-        val login = cloudRequest(
-            method = "POST",
-            path = "/api/v2/login/",
-            body = JSONObject().put("email", email).put("password", password).toString()
+    fun login(
+        email: String,
+        password: String,
+        onProgress: (String) -> Unit = {}
+    ): TabloSession {
+        DiagnosticLogger.log(
+            "AUTH",
+            "LOGIN_START",
+            "emailProvided=${email.isNotBlank()} passwordProvided=${password.isNotEmpty()}"
         )
+        onProgress("Checking your Tablo email and password…")
+
+        val login = try {
+            cloudRequest(
+                method = "POST",
+                path = "/api/v2/login/",
+                body = JSONObject().put("email", email).put("password", password).toString()
+            )
+        } catch (e: ApiException) {
+            if (e.statusCode == 401 || e.statusCode == 403) {
+                throw InvalidCredentialsException()
+            }
+            throw e
+        }
+
         val accessToken = login.getString("access_token")
         val tokenType = login.optString("token_type", "Bearer")
         val authHeader = "$tokenType $accessToken"
 
-        val account = cloudRequest("GET", "/api/v2/account/", null, mapOf("Authorization" to authHeader))
+        DiagnosticLogger.log("AUTH", "CREDENTIALS_ACCEPTED")
+        onProgress("Loading your Tablo account…")
+        val account = cloudRequest(
+            "GET",
+            "/api/v2/account/",
+            null,
+            mapOf("Authorization" to authHeader)
+        )
+
         val profiles = account.optJSONArray("profiles") ?: JSONArray()
         val devices = account.optJSONArray("devices") ?: JSONArray()
-        if (profiles.length() == 0) throw ApiException(0, "No profiles were found on this Tablo account.")
-        if (devices.length() == 0) throw ApiException(0, "No Tablo devices were found on this account.")
 
-        // TabloView also starts with the first profile/device. A picker can be added if an account
-        // has multiple devices or profiles; this first toolbox build targets the single-Tablo setup.
+        if (profiles.length() == 0) {
+            throw ApiException(0, "No profiles were found on this Tablo account.")
+        }
+        if (devices.length() == 0) {
+            throw ApiException(0, "No Tablo devices were found on this account.")
+        }
+
+        DiagnosticLogger.log(
+            "AUTH",
+            "ACCOUNT_LOADED",
+            "profiles=${profiles.length()} devices=${devices.length()}"
+        )
         val profile = profiles.getJSONObject(0)
         val device = devices.getJSONObject(0)
         val profileId = profile.getString("identifier")
         val serverId = device.getString("serverId")
+
+        onProgress("Selecting your Tablo device…")
         val select = cloudRequest(
             "POST",
             "/api/v2/account/select/",
@@ -109,17 +146,25 @@ class TabloApi(private val context: Context) {
             profileId = profileId,
             clientId = UUID.randomUUID().toString()
         )
+
         session = created
         CredentialStore.save(context, created)
+        DiagnosticLogger.log(
+            "AUTH",
+            "LOGIN_COMPLETE",
+            "deviceName=${created.deviceName} sessionStored=true"
+        )
         return created
     }
 
     fun signOut() {
+        DiagnosticLogger.log("AUTH", "SIGN_OUT")
         session = null
         CredentialStore.clear(context)
     }
 
     fun fetchOtaChannels(): List<OtaChannel> {
+        DiagnosticLogger.log("GUIDE", "API_FETCH_START")
         val s = requireSession()
         val path = "/api/v2/account/${s.lighthouseToken}/guide/channels/"
         val headers = mapOf(
@@ -153,10 +198,15 @@ class TabloApi(private val context: Context) {
                 network = info.optString("network")
             )
         }
-        return channels.sortedWith(compareBy<OtaChannel> { it.major }.thenBy { it.minor }.thenBy { it.callSign })
+        val sorted = channels.sortedWith(
+            compareBy<OtaChannel> { it.major }.thenBy { it.minor }.thenBy { it.callSign }
+        )
+        DiagnosticLogger.log("GUIDE", "API_FETCH_COMPLETE", "otaChannels=${sorted.size}")
+        return sorted
     }
 
     fun getTunerSnapshot(): TunerSnapshot {
+        DiagnosticLogger.log("TUNER", "SNAPSHOT_REQUEST")
         val info = localRequest("GET", "/server/info") as? JSONObject
             ?: throw ApiException(0, "The Tablo did not return its device information.")
         val tunerCount = info.optJSONObject("model")?.optInt("tuners", 0)?.takeIf { it > 0 } ?: 0
@@ -184,15 +234,26 @@ class TabloApi(private val context: Context) {
         if (slots.size != tunerCount) {
             throw ApiException(0, "The Tablo returned an incomplete physical tuner list. No test was started.")
         }
-        return TunerSnapshot(
+        val snapshot = TunerSnapshot(
             total = tunerCount,
             busy = slots.count { it.inUse || it.recording },
             recording = slots.count { it.recording },
             slots = slots
         )
+        DiagnosticLogger.log(
+            "TUNER",
+            "SNAPSHOT_COMPLETE",
+            "total=${snapshot.total} busy=${snapshot.busy} free=${snapshot.free} recording=${snapshot.recording}"
+        )
+        return snapshot
     }
 
     fun startWatch(channel: OtaChannel): TabloWatchStream {
+        DiagnosticLogger.log(
+            "WATCH",
+            "API_START_REQUEST",
+            "channel=${channel.displayName} identifier=${channel.identifier}"
+        )
         val path = "/guide/channels/${channel.identifier}/watch"
         val body = JSONObject().apply {
             put("bandwidth", JSONObject.NULL)
@@ -215,31 +276,59 @@ class TabloApi(private val context: Context) {
             localRequest("POST", "$path?lh", body) as JSONObject
         } catch (e: ApiException) {
             if (e.statusCode != 400 && e.statusCode != 404) throw e
-            localRequest("POST", "/watch", JSONObject().put("path", "/guide/channels/${channel.identifier}").toString()) as JSONObject
+            DiagnosticLogger.warn(
+                "WATCH",
+                "PRIMARY_ENDPOINT_FALLBACK",
+                "status=${e.statusCode} channel=${channel.displayName}"
+            )
+            localRequest(
+                "POST",
+                "/watch",
+                JSONObject().put("path", "/guide/channels/${channel.identifier}").toString()
+            ) as JSONObject
         }
         val playlist = response.optString("playlist_url")
         val token = response.optString("token")
         if (playlist.isBlank()) {
+            DiagnosticLogger.warn(
+                "WATCH",
+                "EMPTY_PLAYLIST",
+                "channel=${channel.displayName} tokenPresent=${token.isNotBlank()}"
+            )
             endWatch(token)
             throw ApiException(0, "The Tablo did not return a live stream playlist.")
         }
+        DiagnosticLogger.log(
+            "WATCH",
+            "API_START_COMPLETE",
+            "channel=${channel.displayName} playlist=${DiagnosticLogger.safeEndpoint(playlist)} " +
+                "tokenPresent=${token.isNotBlank()}"
+        )
         return TabloWatchStream(playlist, token)
     }
 
     fun endWatch(token: String) {
-        if (token.isBlank()) return
+        if (token.isBlank()) {
+            DiagnosticLogger.warn("WATCH", "RELEASE_SKIPPED", "Empty session token")
+            return
+        }
+        DiagnosticLogger.log("WATCH", "RELEASE_REQUESTED", "sessionTokenPresent=true")
         try {
             localRequest("DELETE", "/player/sessions/$token")
-        } catch (_: Exception) {
-            // Stopping must remain best-effort even when the Tablo is temporarily unreachable.
+            DiagnosticLogger.log("WATCH", "RELEASE_COMPLETE")
+        } catch (e: Exception) {
+            DiagnosticLogger.error("WATCH", "RELEASE_FAILED", e)
+            // Stopping remains best-effort if the Tablo is temporarily unreachable.
         }
     }
 
     fun validateConnection() {
+        DiagnosticLogger.log("API", "VALIDATE_CONNECTION_START")
         // /ping is the only unsigned local endpoint. It confirms that the cloud-provided address
         // still points to a Tablo; the signed info call confirms that the stored access is accepted.
         requestText("GET", "${requireSession().localUrl}/ping", null, emptyMap())
         localRequest("GET", "/server/info")
+        DiagnosticLogger.log("API", "VALIDATE_CONNECTION_COMPLETE")
     }
 
     private fun requireSession(): TabloSession = session ?: throw ApiException(401, "Sign in to your Tablo account first.")
@@ -284,29 +373,81 @@ class TabloApi(private val context: Context) {
         return JSONObject(text)
     }
 
-    private fun requestText(method: String, address: String, body: String?, headers: Map<String, String>): String {
-        val connection = (URL(address).openConnection() as HttpURLConnection).apply {
-            requestMethod = method
-            connectTimeout = 12000
-            readTimeout = 20000
-            instanceFollowRedirects = true
-            headers.forEach { (name, value) -> setRequestProperty(name, value) }
-            if (body != null) {
-                doOutput = true
-                if (getRequestProperty("Content-Type") == null) setRequestProperty("Content-Type", "application/json")
+    private fun requestText(
+        method: String,
+        address: String,
+        body: String?,
+        headers: Map<String, String>
+    ): String {
+        val startedAt = System.nanoTime()
+        val endpoint = DiagnosticLogger.safeEndpoint(address)
+        val bodyBytes = body?.toByteArray(Charsets.UTF_8)?.size ?: 0
+
+        DiagnosticLogger.log(
+            "HTTP",
+            "REQUEST",
+            "method=$method $endpoint bodyBytes=$bodyBytes headerNames=${headers.keys.sorted().joinToString(",")}"
+        )
+
+        val connection = try {
+            (URL(address).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                connectTimeout = 12000
+                readTimeout = 20000
+                instanceFollowRedirects = true
+                headers.forEach { (name, value) -> setRequestProperty(name, value) }
+                if (body != null) {
+                    doOutput = true
+                    if (getRequestProperty("Content-Type") == null) {
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                }
             }
+        } catch (e: Exception) {
+            DiagnosticLogger.error("HTTP", "CONNECTION_CREATE_FAILED", e)
+            throw e
         }
+
         try {
             if (body != null) {
-                connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                connection.outputStream.use {
+                    it.write(body.toByteArray(Charsets.UTF_8))
+                }
             }
+
             val status = connection.responseCode
-            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val stream = if (status in 200..299) {
+                connection.inputStream
+            } else {
+                connection.errorStream
+            }
+
             val result = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val elapsedMs = (System.nanoTime() - startedAt) / 1_000_000
+
+            DiagnosticLogger.log(
+                "HTTP",
+                "RESPONSE",
+                "method=$method $endpoint status=$status responseChars=${result.length} durationMs=$elapsedMs"
+            )
+
             if (status !in 200..299) {
+                DiagnosticLogger.warn(
+                    "HTTP",
+                    "HTTP_ERROR",
+                    "method=$method $endpoint status=$status responseChars=${result.length}"
+                )
                 throw ApiException(status, result.take(500).ifBlank { "HTTP $status" })
             }
+
             return result
+        } catch (e: Exception) {
+            DiagnosticLogger.error(
+                "HTTP",
+                "REQUEST_FAILED",
+                e
+            )
+            throw e
         } finally {
             connection.disconnect()
         }
@@ -322,5 +463,8 @@ class TabloApi(private val context: Context) {
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 }
+
+class InvalidCredentialsException :
+    Exception("Tablo rejected the email or password.")
 
 class ApiException(val statusCode: Int, message: String) : Exception(message)

@@ -5,3 +5,9 @@ local.properties
 .idea/
 app/libs/ffmpeg-kit.aar
 app/libs/FFmpegKit-source-commit.txt
+
+# Local development clutter and backup copies
+/build.log
+/backups/
+*.before-*
+*.duplicate-backup

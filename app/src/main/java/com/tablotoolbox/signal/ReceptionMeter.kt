@@ -150,19 +150,57 @@ class ReceptionMeter {
     }
 
     private fun parseStreams() {
-        val all = header.toString()
-        val input = Regex("Stream #0:(\\d+)\\S*: Video: .*?([\\d.]+) fps").find(all)
-        val output = Regex("Output #0.*?Stream #0:\\d+\\S*: Video: .*?([\\d.]+) fps", setOf(RegexOption.DOT_MATCHES_ALL)).find(all)
-        if (input != null && output != null) {
-            videoStreamId = input.groupValues[1]
-            fps = input.groupValues[2].toDoubleOrNull()
-            outFps = output.groupValues[1].toDoubleOrNull()
-            if ((fps ?: 0.0) > 0.0 && (outFps ?: 0.0) > 0.0) {
-                lastDetail = String.format(Locale.US, "Broadcast %.2f fps", fps)
-            } else {
-                videoStreamId = null
-            }
+        // FFmpegKit can split one FFmpeg log line across multiple callbacks.
+        // onLog() adds a newline after each callback, so normalize whitespace before parsing.
+        val all = header.toString().replace(Regex("\\s+"), " ")
+
+        val inputStart = all.indexOf("Input #0")
+        if (inputStart < 0) return
+
+        val outputStart = all.indexOf("Output #0", inputStart)
+        val inputEnd = if (outputStart >= 0) outputStart else all.length
+        val inputSection = all.substring(inputStart, inputEnd)
+
+        // Accept fragmented declarations such as:
+        // "Stream #0", ":0", "[0x0]", ": Video:"
+        val videoStreamPattern = Regex(
+            """Stream\s*#0\s*:\s*(\d+)[^:]*:\s*Video:.*?([\d.]+)\s*fps"""
+        )
+
+        val input = videoStreamPattern.find(inputSection) ?: return
+        val inputFps = input.groupValues[2].toDoubleOrNull()
+
+        if (inputFps == null || inputFps <= 0.0) {
+            DiagnosticLogger.warn(
+                "METER",
+                "INVALID_STREAM_FRAME_RATE",
+                "inputFps=${input.groupValues[2]}"
+            )
+            return
         }
+
+        val outputSection = if (outputStart >= 0) all.substring(outputStart) else ""
+        val parsedOutputFps = videoStreamPattern.find(outputSection)
+            ?.groupValues
+            ?.getOrNull(2)
+            ?.toDoubleOrNull()
+            ?.takeIf { it > 0.0 }
+
+        // The null output normally preserves the input frame rate.
+        // Do not block meter startup if FFmpeg omits the output FPS.
+        val outputFps = parsedOutputFps ?: inputFps
+
+        videoStreamId = input.groupValues[1]
+        fps = inputFps
+        outFps = outputFps
+
+        lastDetail = String.format(Locale.US, "Broadcast %.2f fps", inputFps)
+
+        DiagnosticLogger.log(
+            "METER",
+            "VIDEO_STREAM_PARSED",
+            "streamId=$videoStreamId inputFps=$fps outputFps=$outFps outputFpsFallback=${parsedOutputFps == null}"
+        )
     }
 
     private fun addScores(stamps: List<Long>, score: Double) {

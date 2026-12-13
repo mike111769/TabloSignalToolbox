@@ -11,12 +11,21 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-/** Stores Tablo access tokens encrypted with an AES key held by Android Keystore.
- * The Tablo password is never written to disk.
+data class SavedTabloCredentials(
+    val email: String,
+    val password: String
+)
+
+/**
+ * Stores Tablo session tokens and optional remembered login credentials.
+ * Both are encrypted with separate AES keys protected by Android Keystore.
  */
 object CredentialStore {
     private const val KEY_ALIAS = "tablo.signal.toolbox.tokens"
     private const val FILE_NAME = "tablo_session.bin"
+
+    private const val LOGIN_KEY_ALIAS = "tablo.signal.toolbox.login"
+    private const val LOGIN_FILE_NAME = "tablo_login.bin"
 
     fun save(context: Context, session: TabloSession) {
         val json = JSONObject().apply {
@@ -29,32 +38,16 @@ object CredentialStore {
             put("deviceName", session.deviceName)
             put("profileId", session.profileId)
             put("clientId", session.clientId)
-        }.toString().toByteArray(Charsets.UTF_8)
+        }.toString()
 
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val encrypted = cipher.doFinal(json)
-        val iv = cipher.iv
-        val out = ByteArray(1 + iv.size + encrypted.size)
-        out[0] = iv.size.toByte()
-        System.arraycopy(iv, 0, out, 1, iv.size)
-        System.arraycopy(encrypted, 0, out, 1 + iv.size, encrypted.size)
-        File(context.filesDir, FILE_NAME).writeBytes(out)
+        writeEncrypted(context, FILE_NAME, KEY_ALIAS, json.toByteArray(Charsets.UTF_8))
     }
 
     fun load(context: Context): TabloSession? {
-        val file = File(context.filesDir, FILE_NAME)
-        if (!file.exists()) return null
         return try {
-            val bytes = file.readBytes()
-            if (bytes.isEmpty()) return null
-            val ivLength = bytes[0].toInt() and 0xff
-            if (ivLength !in 12..16 || bytes.size <= 1 + ivLength) return null
-            val iv = bytes.copyOfRange(1, 1 + ivLength)
-            val encrypted = bytes.copyOfRange(1 + ivLength, bytes.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            val json = JSONObject(String(cipher.doFinal(encrypted), Charsets.UTF_8))
+            val plaintext = readEncrypted(context, FILE_NAME, KEY_ALIAS) ?: return null
+            val json = JSONObject(String(plaintext, Charsets.UTF_8))
+
             TabloSession(
                 email = json.optString("email"),
                 accountToken = json.getString("accountToken"),
@@ -71,25 +64,110 @@ object CredentialStore {
         }
     }
 
-    fun clear(context: Context) {
-        File(context.filesDir, FILE_NAME).delete()
-        try {
-            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            keyStore.deleteEntry(KEY_ALIAS)
+    fun saveLoginCredentials(context: Context, email: String, password: String) {
+        val json = JSONObject()
+            .put("email", email)
+            .put("password", password)
+            .toString()
+
+        writeEncrypted(
+            context,
+            LOGIN_FILE_NAME,
+            LOGIN_KEY_ALIAS,
+            json.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    fun loadLoginCredentials(context: Context): SavedTabloCredentials? {
+        return try {
+            val plaintext = readEncrypted(
+                context,
+                LOGIN_FILE_NAME,
+                LOGIN_KEY_ALIAS
+            ) ?: return null
+
+            val json = JSONObject(String(plaintext, Charsets.UTF_8))
+            val email = json.getString("email")
+            val password = json.getString("password")
+
+            if (email.isBlank() || password.isBlank()) null
+            else SavedTabloCredentials(email, password)
         } catch (_: Exception) {
-            // Nothing to clear.
+            null
         }
     }
 
-    private fun getOrCreateKey(): SecretKey {
+    fun clearLoginCredentials(context: Context) {
+        File(context.filesDir, LOGIN_FILE_NAME).delete()
+        deleteKey(LOGIN_KEY_ALIAS)
+    }
+
+    fun clear(context: Context) {
+        File(context.filesDir, FILE_NAME).delete()
+        deleteKey(KEY_ALIAS)
+        clearLoginCredentials(context)
+    }
+
+    private fun writeEncrypted(
+        context: Context,
+        fileName: String,
+        alias: String,
+        plaintext: ByteArray
+    ) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(alias))
+
+        val encrypted = cipher.doFinal(plaintext)
+        val iv = cipher.iv
+        val output = ByteArray(1 + iv.size + encrypted.size)
+
+        output[0] = iv.size.toByte()
+        System.arraycopy(iv, 0, output, 1, iv.size)
+        System.arraycopy(encrypted, 0, output, 1 + iv.size, encrypted.size)
+
+        File(context.filesDir, fileName).writeBytes(output)
+    }
+
+    private fun readEncrypted(
+        context: Context,
+        fileName: String,
+        alias: String
+    ): ByteArray? {
+        val file = File(context.filesDir, fileName)
+        if (!file.exists()) return null
+
+        val bytes = file.readBytes()
+        if (bytes.isEmpty()) return null
+
+        val ivLength = bytes[0].toInt() and 0xff
+        if (ivLength !in 12..16 || bytes.size <= 1 + ivLength) return null
+
+        val iv = bytes.copyOfRange(1, 1 + ivLength)
+        val encrypted = bytes.copyOfRange(1 + ivLength, bytes.size)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            getOrCreateKey(alias),
+            GCMParameterSpec(128, iv)
+        )
+
+        return cipher.doFinal(encrypted)
+    }
+
+    private fun getOrCreateKey(alias: String): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = keyStore.getKey(KEY_ALIAS, null)
+        val existing = keyStore.getKey(alias, null)
         if (existing is SecretKey) return existing
 
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val generator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        )
+
         generator.init(
             KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
+                alias,
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
             )
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -97,6 +175,16 @@ object CredentialStore {
                 .setRandomizedEncryptionRequired(true)
                 .build()
         )
+
         return generator.generateKey()
+    }
+
+    private fun deleteKey(alias: String) {
+        try {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            keyStore.deleteEntry(alias)
+        } catch (_: Exception) {
+            // Nothing to delete.
+        }
     }
 }

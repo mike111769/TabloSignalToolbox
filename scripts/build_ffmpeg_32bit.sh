@@ -38,14 +38,14 @@ else
   git -C "$BUILD_ROOT" submodule update --init --recursive
 fi
 
-cd "$BUILD_ROOT"
+cd "$BUILD_ROOT/android-8.1-lts"
 echo "Building maintained FFmpegKit for 32-bit ARM (armeabi-v7a)..."
 # Keep the ARMv7 variants; explicitly exclude all 64-bit and x86 ABIs.
-./android.sh --full --enable-android-media-codec --enable-android-zlib \
+./android.sh --lts --full --api-level=21 --enable-android-media-codec --enable-android-zlib \
   --disable-lib-gnutls \
   --disable-arm64-v8a --disable-x86 --disable-x86-64
 
-AAR="$BUILD_ROOT/prebuilt/bundle-android-aar/ffmpeg-kit/ffmpeg-kit.aar"
+AAR="$BUILD_ROOT/android-8.1-lts/prebuilt/bundle-android-aar-lts/ffmpeg-kit/ffmpeg-kit.aar"
 if [[ ! -f "$AAR" ]]; then
   echo "ERROR: Expected AAR was not produced at: $AAR" >&2
   echo "Inspect the FFmpegKit build output under: $BUILD_ROOT/prebuilt" >&2
