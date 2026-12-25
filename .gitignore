@@ -11,3 +11,6 @@ app/libs/FFmpegKit-source-commit.txt
 /backups/
 *.before-*
 *.duplicate-backup
+
+# Build logs
+build-gradlew-output.log
