@@ -1455,7 +1455,7 @@ class MainActivity : Activity() {
             Screen.MONITOR -> stopTest(returnToChannels = true)
             Screen.DUAL -> {
                 stopAllDual()
-                renderChannels("Both tuner sessions were released.")
+                finish()  // Return to Android TV launcher from top-level dashboard screen
             }
             Screen.CHANNELS, Screen.DIAGNOSTICS -> renderDualScreen("Dashboard")
             Screen.LOGIN -> finish()
